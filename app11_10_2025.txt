@@ -1,0 +1,286 @@
+# ════════════════════════════════════════════════════════
+# 🔹 ABSCHNITT 1: SETUP & UI-EINGABEN
+# ════════════════════════════════════════════════════════
+
+import streamlit as st
+import requests
+from datetime import date, datetime
+from typing import List, Dict, Any, Optional
+
+st.set_page_config(page_title="Fixtures + Odds + Fixed Leagues", layout="centered")
+st.title("⚽ Spielplan + Over/Under 1.5 + feste Liga-Auswahl")
+
+# API Key Handling
+api_key: Optional[str] = None
+try:
+    if "api" in st.secrets and "key" in st.secrets["api"]:
+        api_key = st.secrets["api"]["key"]
+except Exception:
+    pass
+
+if not api_key:
+    api_key = st.text_input("API Key (falls nicht in secrets.toml hinterlegt)", type="password")
+
+# UI-Eingaben
+selected_date = st.date_input("📅 Wähle ein Datum", value=date.today())
+debug_mode = st.checkbox("Debug: rohe Odds-JSON anzeigen", value=False)
+min_odd = st.slider("Minimalquote (Odds ≥)", 1.0, 10.0, 1.20, 0.01)
+max_odd = st.slider("Maximalquote (Odds ≤)", 1.0, 20.0, 5.0, 0.01)
+past_matches_n = st.slider("Vergangene Spiele pro Team", 1, 30, 10, 1)
+show_team_analysis = st.checkbox("Team‑Analyse anzeigen", value=True)
+show_only_over = st.checkbox("Nur Over 1.5 anzeigen", value=True)
+bookmaker_choice = st.selectbox("Bevorzugter Anbieter", ["Betano", "Pinnacle", "1xBet", "Betfair", "10Bet"])
+PREFERRED_BOOKMAKER = bookmaker_choice
+
+# KI-Kombi-Einstellungen
+ziel_gesamtquote = st.slider("Ziel-Gesamtquote für Kombiwette", 2.0, 100.0, 5.0, 0.1)
+max_kombi_spiele = st.slider("Maximale Anzahl Spiele in Kombi", 2, 50, 5, 1)
+# ════════════════════════════════════════════════════════
+# 🔹 ABSCHNITT 2: KONSTANTEN & FUNKTIONEN
+# ════════════════════════════════════════════════════════
+
+BASE_URL = "https://v3.football.api-sports.io"
+HEADERS_BASE = {"Accept": "application/json"}
+TIMEOUT = 15
+
+TARGET_LEAGUES = {
+    78: "Bundesliga", 79: "2. Bundesliga", 80: "3. Liga",
+    39: "Premier League", 40: "Championship", 41: "League One", 42: "League Two",
+    140: "La Liga", 141: "La Liga 2", 135: "Serie A", 136: "Serie B",
+    61: "Ligue 1", 62: "Ligue 2", 88: "Eredivisie", 89: "Eerste Divisie",
+    94: "Primeira Liga", 95: "Liga Portugal 2", 106: "Ekstraklasa", 107: "I Liga",
+    218: "Bundesliga (AT)", 219: "2. Liga (AT)", 203: "Fortuna Liga (CZ)",
+    103: "Allsvenskan (SE)", 104: "Superettan (SE)", 45: "Superliga (DK)",
+    244: "Veikkausliiga (FI)", 1031: "Eliteserien (NO)"
+}
+
+def request_json(url: str, key: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+    headers = {**HEADERS_BASE, "x-apisports-key": key}
+    r = requests.get(url, headers=headers, params=params or {}, timeout=TIMEOUT)
+    r.raise_for_status()
+    return r.json()
+
+def fetch_fixtures(key: str, target_date: date) -> List[Dict[str, Any]]:
+    ds = target_date.strftime("%Y-%m-%d")
+    j = request_json(f"{BASE_URL}/fixtures", key, params={"date": ds})
+    items = []
+    for it in j.get("response", []):
+        league = it.get("league", {}) or {}
+        fixture = it.get("fixture", {}) or {}
+        teams = it.get("teams", {}) or {}
+        iso = fixture.get("date")
+        try:
+            time_str = datetime.fromisoformat(iso.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M UTC") if iso else ""
+        except Exception:
+            time_str = iso or ""
+        items.append({
+            "fixture_id": fixture.get("id"),
+            "competition": league.get("name"),
+            "league_id": league.get("id"),
+            "country": league.get("country"),
+            "time": time_str,
+            "home": teams.get("home", {}).get("name"),
+            "away": teams.get("away", {}).get("name"),
+            "home_id": teams.get("home", {}).get("id"),
+            "away_id": teams.get("away", {}).get("id"),
+        })
+    return items
+
+def fetch_odds_raw(key: str, fixture_id: int) -> Dict[str, Any]:
+    return request_json(f"{BASE_URL}/odds", key, params={"fixture": fixture_id})
+
+def extract_over_under_15_for_bookmaker(j: Dict[str, Any], bookmaker_name: str) -> List[Dict[str, Any]]:
+    def to_float(x):
+        try: return float(str(x).strip().replace(",", "."))
+        except: return None
+    result = []
+    for item in j.get("response", []) or []:
+        for bm in item.get("bookmakers", []) or []:
+            if (bm.get("name") or "").strip() != bookmaker_name:
+                continue
+            for bet in bm.get("bets", []) or []:
+                name = (bet.get("name") or "").lower()
+                if "goals over/under" not in name: continue
+                if any(x in name for x in ["first","second","half","home","away","team"]): continue
+                for val in bet.get("values", []) or []:
+                    v = (val.get("value") or "").lower().strip()
+                    odd = to_float(val.get("odd"))
+                    if odd is None: continue
+                    if v in ("over 1.5","over 1.50"): result.append({"direction":"Over","odd":odd})
+                    elif v in ("under 1.5","under 1.50"): result.append({"direction":"Under","odd":odd})
+    return result
+
+def fetch_team_last_fixtures(key: str, team_id: int, last: int) -> List[Dict[str, Any]]:
+    j = request_json(f"{BASE_URL}/fixtures", key, params={"team": team_id, "last": last})
+    return j.get("response", []) if isinstance(j, dict) else []
+
+def analyze_team_over15_rate(key: str, team_id: Optional[int], n: int) -> Optional[float]:
+    if not team_id: return None
+    fixtures = fetch_team_last_fixtures(key, team_id, n)
+    total = 0; count = 0
+    for f in fixtures:
+        gh = f.get("goals", {}).get("home"); ga = f.get("goals", {}).get("away")
+        if gh is None or ga is None: continue
+        total += 1
+        if (gh + ga) > 1.5: count += 1
+    return round(100.0 * count / total, 1) if total else None
+
+def berechne_score(quote: float, home_rate: Optional[float], away_rate: Optional[float]) -> int:
+    score = 0
+    if quote >= min_odd:
+        score += (quote - min_odd) * 5
+    if home_rate is not None:
+        score += home_rate / 20
+    if away_rate is not None:
+        score += away_rate / 20
+    return min(round(score), 10)
+
+def finde_beste_kombi(spiele: List[Dict[str, Any]], zielquote: float, max_spiele: int) -> List[Dict[str, Any]]:
+    kandidaten = []
+    for m in spiele:
+        quote = m.get("quote")
+        hr = m.get("home_rate")
+        ar = m.get("away_rate")
+        if quote is None or hr is None or ar is None:
+            continue
+        score = berechne_score(quote, hr, ar)
+        m["score"] = score
+        kandidaten.append(m)
+
+    kandidaten = sorted(kandidaten, key=lambda x: x["score"], reverse=True)
+    kombi = []
+    gesamt = 1.0
+    for m in kandidaten:
+        if len(kombi) >= max_spiele:
+            break
+        gesamt *= m["quote"]
+        kombi.append(m)
+        if gesamt >= zielquote:
+            break
+    return kombi
+
+# ════════════════════════════════════════════════════════
+# 🔹 ABSCHNITT 3: SESSION & MATCH-LADEN
+# ════════════════════════════════════════════════════════
+
+if "api_cache" not in st.session_state:
+    st.session_state["api_cache"] = {"fixtures": None, "date": None}
+
+selected_ids = st.multiselect(
+    "Wähle Liga",
+    options=list(TARGET_LEAGUES.keys()),
+    format_func=lambda x: TARGET_LEAGUES[x]
+)
+
+if st.button("Matches laden"):
+    if not api_key:
+        st.error("Bitte API Key eingeben (secrets.toml oder Textfeld oben).")
+    else:
+        fixtures = fetch_fixtures(api_key.strip(), selected_date)
+        st.session_state["api_cache"]["fixtures"] = fixtures
+        st.session_state["api_cache"]["date"] = selected_date.strftime("%Y-%m-%d")
+        st.success(f"{len(fixtures)} Matches geladen")
+# ════════════════════════════════════════════════════════
+# 🔹 ABSCHNITT 4: ANZEIGE & KI-KOMBI-VORSCHLAG
+# ════════════════════════════════════════════════════════
+
+cache = st.session_state["api_cache"]
+if api_key and cache.get("fixtures") and cache.get("date") == selected_date.strftime("%Y-%m-%d"):
+    fixtures = cache["fixtures"]
+    filtered = [f for f in fixtures if f["league_id"] in selected_ids] if selected_ids else fixtures
+
+    if not filtered:
+        st.info("Keine Fixtures in den ausgewählten Ligen.")
+    else:
+        st.write(f"Gefilterte Spiele: {len(filtered)}")
+
+        bewertete_spiele = []
+
+        # Fortschrittsbalken initialisieren
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        total = len(filtered)
+
+        for idx, m in enumerate(filtered, start=1):
+            with st.expander(f"{m['competition']} — {m['time']} | {m['home']} vs {m['away']}", expanded=False):
+                st.write(f"Match geladen: {m['home']} vs {m['away']}")
+
+                try:
+                    raw = fetch_odds_raw(api_key.strip(), m["fixture_id"])
+                    if debug_mode:
+                        st.json(raw)
+
+                    cleaned = extract_over_under_15_for_bookmaker(raw, PREFERRED_BOOKMAKER)
+                    over_items = [
+                        x for x in cleaned
+                        if x["direction"] == "Over" and min_odd <= x["odd"] <= max_odd
+                    ]
+                    under_items = [
+                        x for x in cleaned
+                        if x["direction"] == "Under" and min_odd <= x["odd"] <= max_odd
+                    ]
+
+                    if cleaned:
+                        st.write(f"**{PREFERRED_BOOKMAKER} — Over/Under 1.5 (Odds {min_odd}–{max_odd})**")
+                        if show_only_over:
+                            if over_items:
+                                for e in over_items:
+                                    st.write(f"- Over 1.5: {e['odd']}")
+                            else:
+                                st.info("Keine Over 1.5 Quoten verfügbar")
+                        else:
+                            if over_items:
+                                for e in over_items:
+                                    st.write(f"- Over 1.5: {e['odd']}")
+                            if under_items:
+                                for e in under_items:
+                                    st.write(f"- Under 1.5: {e['odd']}")
+                            if not over_items and not under_items:
+                                st.info("Keine passenden Quoten verfügbar")
+                    else:
+                        st.info(f"Keine Over/Under 1.5 Quoten bei {PREFERRED_BOOKMAKER} gefunden")
+
+                    # Team-Analyse
+                    hr = analyze_team_over15_rate(api_key.strip(), m.get("home_id"), past_matches_n)
+                    ar = analyze_team_over15_rate(api_key.strip(), m.get("away_id"), past_matches_n)
+                    if show_team_analysis:
+                        st.markdown("**Team-Analyse**")
+                        if hr is None:
+                            st.write(f"- {m['home']}: keine Daten verfügbar")
+                        else:
+                            st.write(f"- {m['home']}: {hr}% Over 1.5 in letzten {past_matches_n} Spielen")
+                        if ar is None:
+                            st.write(f"- {m['away']}: keine Daten verfügbar")
+                        else:
+                            st.write(f"- {m['away']}: {ar}% Over 1.5 in letzten {past_matches_n} Spielen")
+
+                    # Für KI-Bewertung speichern
+                    if over_items:
+                        m.update({"quote": over_items[0]["odd"], "home_rate": hr, "away_rate": ar})
+                        bewertete_spiele.append(m)
+
+                except Exception as e:
+                    st.error(f"Fehler bei Spielanalyse: {e}")
+
+            # Fortschritt aktualisieren
+            progress = int(idx / total * 100)
+            progress_bar.progress(progress)
+            status_text.text(f"Analysiere Spiel {idx} von {total} ...")
+
+        # Am Ende
+        status_text.text("Analyse abgeschlossen ✅")
+
+        # KI-Kombi-Vorschlag
+        beste_kombi = finde_beste_kombi(bewertete_spiele, ziel_gesamtquote, max_kombi_spiele)
+
+        if beste_kombi:
+            st.markdown("### 🧠 KI-Vorschlag für Kombiwette")
+            gesamt = 1.0
+            for m in beste_kombi:
+                gesamt *= m["quote"]
+                st.write(f"✅ {m['home']} vs {m['away']} — Quote: {m['quote']} — Score: {m['score']}/10")
+            st.success(f"Gesamtquote: {round(gesamt, 2)} mit {len(beste_kombi)} Spielen")
+        else:
+            st.warning("Keine passende Kombination gefunden, die deine Zielquote erreicht.")
+else:
+    st.info("Bitte API Key setzen und auf 'Matches laden' klicken.")
